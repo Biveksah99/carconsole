@@ -1,0 +1,26 @@
+{
+  "name": "apex-grid",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Realistic multiplayer browser racing game with phone-as-controller support",
+  "type": "module",
+  "workspaces": [
+    "packages/shared",
+    "packages/server",
+    "packages/web"
+  ],
+  "scripts": {
+    "build:shared": "npm run build -w @apex-grid/shared",
+    "build:server": "npm run build -w @apex-grid/server",
+    "build:web": "npm run build -w @apex-grid/web",
+    "build": "npm run build:shared && npm run build:server && npm run build:web",
+    "dev:server": "npm run dev -w @apex-grid/server",
+    "dev:web": "npm run dev -w @apex-grid/web",
+    "start": "npm run start -w @apex-grid/server",
+    "test": "npm run build:shared && npm run test -w @apex-grid/shared && npm run test -w @apex-grid/server",
+    "typecheck": "npm run build:shared && npm run typecheck -w @apex-grid/server && npm run typecheck -w @apex-grid/web"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
