@@ -107,3 +107,4 @@ npm run typecheck
 - The current release uses high-detail procedural multi-part sports car geometry and procedural PBR canvas textures rather than external `.glb` photogrammetry assets so the app loads instantaneously with zero external CDN dependencies. The `buildSportsCarRig` interface in `packages/web/src/engine/carModel.ts` is isolated for easy upgrade to `.glb` models via `GLTFLoader`.
 - Physics runs a custom fixed-timestep 2.5D vehicle dynamics model shared identically between Node.js and the browser (instead of WASM Rapier) for ultra-low server CPU overhead and deterministic client/server parity.
 - Additional circuits can be added by appending entries to `TRACKS` in `packages/shared/src/track.ts`.
+# carconsole
