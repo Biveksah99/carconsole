@@ -14,6 +14,7 @@ import {
   JoinRoomPayload,
   normalizeRoomCode,
   PHYSICS_DT,
+  PickupRuntimeState,
   PlayerInfo,
   RaceSettings,
   RaceSnapshot,
@@ -50,6 +51,7 @@ export interface ManagedRoom {
   lastSnapshotBroadcastAt: number;
   finishGraceEndsAt: number | null;
   usedNumbers: Set<number>;
+  pickupRespawns: Map<string, number>; // pickupId -> respawn remaining ms
 }
 
 const MAX_PLAYERS_DEFAULT = 7;
@@ -114,6 +116,7 @@ export class RoomManager {
       lastSnapshotBroadcastAt: 0,
       finishGraceEndsAt: null,
       usedNumbers: new Set(),
+      pickupRespawns: new Map(),
     };
 
     this.rooms.set(code, room);
@@ -322,6 +325,7 @@ export class RoomManager {
     const now = Date.now();
     room.runtimes.clear();
 
+    room.pickupRespawns.clear();
     const orderedSessions = Array.from(room.sessions.values()).sort((a, b) => a.info.joinedAt - b.info.joinedAt);
     orderedSessions.forEach((session, idx) => {
       session.startPosition = idx + 1;
@@ -541,6 +545,41 @@ export class RoomManager {
 
         if (allowMovement) {
           resolveCarCollisions(runtimesList);
+
+          // Tick pickup respawn timers
+          const dtMs = PHYSICS_DT * 1000;
+          for (const [pid, rem] of room.pickupRespawns.entries()) {
+            const nextRem = rem - dtMs;
+            if (nextRem <= 0) {
+              room.pickupRespawns.delete(pid);
+            } else {
+              room.pickupRespawns.set(pid, nextRem);
+            }
+          }
+
+          // Check vehicle pickup collection (4-6s skill buffs!)
+          for (const pickup of track.pickups) {
+            if (room.pickupRespawns.has(pickup.id)) continue;
+            for (const rt of runtimesList) {
+              const s = rt.state;
+              const dx = s.x - pickup.x;
+              const dz = s.z - pickup.z;
+              const hitR = pickup.radius + 1.8;
+              if (dx * dx + dz * dz <= hitR * hitR) {
+                if (pickup.skill === 'cooldown') {
+                  s.boostCooldownMs = 0;
+                  s.activeSkill = 'cooldown';
+                  s.skillRemainingMs = pickup.durationMs;
+                } else {
+                  s.activeSkill = pickup.skill;
+                  s.skillRemainingMs = pickup.durationMs;
+                }
+                room.pickupRespawns.set(pickup.id, 12000);
+                break;
+              }
+            }
+          }
+
           assignPositions(runtimesList.map((r) => r.state));
         }
       }
@@ -587,6 +626,10 @@ export class RoomManager {
             countdownRemainingMs,
             vehicles: Array.from(room.runtimes.values()).map((r) => ({ ...r.state })),
             results: room.state.results,
+            pickups: track.pickups.map((p): PickupRuntimeState => {
+              const rem = room.pickupRespawns.get(p.id) ?? 0;
+              return { id: p.id, available: rem <= 0, respawnRemainingMs: Math.max(0, Math.round(rem)) };
+            }),
           },
         });
       }

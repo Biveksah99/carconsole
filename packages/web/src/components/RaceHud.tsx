@@ -20,7 +20,7 @@ interface RaceHudProps {
 const CAMERA_LABEL: Record<CameraMode, string> = {
   broadcast: 'Broadcast',
   pack_chase: 'Pack Chase',
-  leader: 'Leader',
+  leader: 'GTA Chase',
   overview: 'Overview',
 };
 
@@ -150,17 +150,85 @@ export const RaceHud: React.FC<RaceHudProps> = ({
 
         {hasLocalKeyboardDriver && (
           <div className="glass" style={{ padding: '8px 14px', borderRadius: 10, fontSize: 12, color: '#cbd5e1' }}>
-            <strong>WASD / Arrows</strong> Drive · <strong>Space</strong> Handbrake · <strong>R</strong> Reset · <strong>C</strong> Camera
+            <strong>WASD / Arrows</strong> Drive · <strong>Shift</strong> Nitro 5s · <strong>Space</strong> Drift · <strong>R</strong> Reset · <strong>C</strong> Camera
           </div>
         )}
 
         {focusCar && (
-          <div className="speed-cluster glass">
-            <div>
-              <div className="stat-label">{playerMap.get(focusCar.playerId)?.name ?? 'Leader'} · KM/H</div>
-              <div className="speed-num">{Math.round(focusCar.speedKmh)}</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
+            {focusCar.activeSkill && (
+              <div
+                className="glass"
+                style={{
+                  padding: '5px 12px',
+                  borderRadius: 99,
+                  fontSize: 12,
+                  fontWeight: 700,
+                  letterSpacing: '0.06em',
+                  color: '#fff',
+                  borderColor:
+                    focusCar.activeSkill === 'turbo'
+                      ? '#f59e0b'
+                      : focusCar.activeSkill === 'grip'
+                      ? '#22c55e'
+                      : focusCar.activeSkill === 'shield'
+                      ? '#38bdf8'
+                      : '#a855f7',
+                }}
+              >
+                {focusCar.activeSkill === 'turbo'
+                  ? '⚡ TURBO SURGE'
+                  : focusCar.activeSkill === 'grip'
+                  ? '🛞 SUPER GRIP'
+                  : focusCar.activeSkill === 'shield'
+                  ? '🛡 SHIELD'
+                  : '❄ NITRO REFILL'}{' '}
+                {(focusCar.skillRemainingMs / 1000).toFixed(1)}s
+              </div>
+            )}
+
+            <div className="speed-cluster glass" style={{ flexDirection: 'column', gap: 6, alignItems: 'stretch' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+                <div>
+                  <div className="stat-label">{playerMap.get(focusCar.playerId)?.name ?? 'Leader'} · KM/H</div>
+                  <div className="speed-num">{Math.round(focusCar.speedKmh)}</div>
+                </div>
+                <div className="gear-badge">{focusCar.gear === -1 ? 'R' : focusCar.gear === 0 ? 'N' : focusCar.gear}</div>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, fontWeight: 700, letterSpacing: '0.08em' }}>
+                  <span style={{ color: focusCar.boostActive ? '#38bdf8' : focusCar.boostCooldownMs > 0 ? '#94a3b8' : '#fbbf24' }}>
+                    {focusCar.boostActive
+                      ? 'NITRO ACTIVE'
+                      : focusCar.boostCooldownMs > 0
+                      ? `COOLDOWN ${Math.ceil(focusCar.boostCooldownMs / 1000)}s`
+                      : 'NITRO READY'}
+                  </span>
+                  <span>
+                    {focusCar.boostActive ? `${(focusCar.boostRemainingMs / 1000).toFixed(1)}s` : ''}
+                  </span>
+                </div>
+                <div style={{ height: 5, background: 'rgba(255,255,255,0.12)', borderRadius: 99, overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      height: '100%',
+                      borderRadius: 99,
+                      transition: 'width 80ms linear',
+                      width: focusCar.boostActive
+                        ? `${Math.max(0, Math.min(100, (focusCar.boostRemainingMs / 5000) * 100))}%`
+                        : focusCar.boostCooldownMs > 0
+                        ? `${Math.max(0, Math.min(100, (1 - focusCar.boostCooldownMs / 10000) * 100))}%`
+                        : '100%',
+                      background: focusCar.boostActive
+                        ? 'linear-gradient(90deg, #38bdf8, #0ea5e9)'
+                        : focusCar.boostCooldownMs > 0
+                        ? '#64748b'
+                        : 'linear-gradient(90deg, #f59e0b, #ea580c)',
+                    }}
+                  />
+                </div>
+              </div>
             </div>
-            <div className="gear-badge">{focusCar.gear === -1 ? 'R' : focusCar.gear === 0 ? 'N' : focusCar.gear}</div>
           </div>
         )}
       </div>

@@ -211,22 +211,62 @@ export const App: React.FC = () => {
 
   // Keyboard listener for laptop camera switching & optional local keyboard test driver
   useEffect(() => {
+    const normalizeKey = (e: KeyboardEvent): string => {
+      if (e.code) return e.code;
+      const k = e.key.toLowerCase();
+      if (k === 'w') return 'KeyW';
+      if (k === 'a') return 'KeyA';
+      if (k === 's') return 'KeyS';
+      if (k === 'd') return 'KeyD';
+      if (k === 'r') return 'KeyR';
+      if (k === 'c') return 'KeyC';
+      if (k === ' ') return 'Space';
+      if (k === 'arrowup') return 'ArrowUp';
+      if (k === 'arrowdown') return 'ArrowDown';
+      if (k === 'arrowleft') return 'ArrowLeft';
+      if (k === 'arrowright') return 'ArrowRight';
+      return e.code || k;
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      const code = e.code;
+      const code = normalizeKey(e);
+      if (
+        view === 'race' &&
+        (code === 'ArrowUp' ||
+          code === 'ArrowDown' ||
+          code === 'ArrowLeft' ||
+          code === 'ArrowRight' ||
+          code === 'Space')
+      ) {
+        e.preventDefault();
+      }
       keysRef.current.add(code);
       if (code === 'KeyC' && view === 'race') {
         cycleCamera();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      keysRef.current.delete(e.code);
+      keysRef.current.delete(normalizeKey(e));
     };
-    window.addEventListener('keydown', onKeyDown);
+    const clearKeys = () => {
+      keysRef.current.clear();
+    };
+    const onBlur = () => {
+      if (!document.hasFocus()) clearKeys();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) clearKeys();
+    };
+    window.addEventListener('keydown', onKeyDown, { passive: false });
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [view, cycleCamera]);
 
@@ -246,6 +286,7 @@ export const App: React.FC = () => {
       const throttle = k.has('ArrowUp') || k.has('KeyW') ? 1 : 0;
       const brake = k.has('ArrowDown') || k.has('KeyS') ? 1 : 0;
       const handbrake = k.has('Space');
+      const boost = k.has('ShiftLeft') || k.has('ShiftRight') || k.has('KeyE');
       const reset = k.has('KeyR');
 
       const input: ControlInput = {
@@ -255,6 +296,7 @@ export const App: React.FC = () => {
         throttle,
         brake,
         handbrake,
+        boost,
         reset,
       };
       socket.emit('player:input', input);
@@ -292,6 +334,7 @@ export const App: React.FC = () => {
           setRoom(res.room);
           setPlayerId(res.playerId);
           setLocalKeyboardPlayerId(res.playerId);
+          setCameraMode('leader');
           window.history.replaceState(null, '', `/lobby/${res.roomCode}`);
           socket.emit('race:start', res.roomCode);
           setView('race');

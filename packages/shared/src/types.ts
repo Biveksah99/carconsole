@@ -5,6 +5,36 @@ export type TransmissionMode = 'auto' | 'manual';
 export type SurfaceType = 'asphalt' | 'curb' | 'grass' | 'gravel';
 export type CarId = 'apex-coupe' | 'gt-thunder' | 'stratos-rs';
 export type TrackId = 'solara-gp';
+export type SkillType = 'turbo' | 'grip' | 'shield' | 'cooldown';
+
+export interface TrackObstacle {
+  id: string;
+  kind: 'barrier' | 'bollard' | 'chicane_block';
+  x: number;
+  y: number;
+  z: number;
+  heading: number;
+  radius: number;
+  halfWidth: number;
+  halfLength: number;
+}
+
+export interface TrackPickup {
+  id: string;
+  skill: SkillType;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  durationMs: number;
+  label: string;
+}
+
+export interface PickupRuntimeState {
+  id: string;
+  available: boolean;
+  respawnRemainingMs: number;
+}
 
 export interface CarColorOption {
   id: string;
@@ -86,6 +116,7 @@ export interface ControlInput {
   throttle: number; // 0 to 1
   brake: number; // 0 to 1
   handbrake: boolean;
+  boost?: boolean; // 5s nitro boost button
   shiftUp?: boolean;
   shiftDown?: boolean;
   reset?: boolean;
@@ -128,6 +159,13 @@ export interface VehicleState {
   finished: boolean;
   position: number;
   isGrounded: boolean;
+  // Nitro Boost (5s active, 10s cooldown)
+  boostActive: boolean;
+  boostRemainingMs: number;
+  boostCooldownMs: number;
+  // Track Skill Pickup Buff (4-6s active)
+  activeSkill: SkillType | null;
+  skillRemainingMs: number;
 }
 
 export interface RaceResultEntry {
@@ -176,6 +214,7 @@ export interface RaceSnapshot {
   countdownRemainingMs: number;
   vehicles: VehicleState[];
   results: RaceResultEntry[];
+  pickups?: PickupRuntimeState[];
 }
 
 export interface NetworkInfo {

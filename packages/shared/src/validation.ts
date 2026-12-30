@@ -47,6 +47,7 @@ export function sanitizeControlInput(raw: Partial<ControlInput> | null | undefin
     throttle: clamp(typeof raw?.throttle === 'number' ? raw.throttle : 0, 0, 1),
     brake: clamp(typeof raw?.brake === 'number' ? raw.brake : 0, 0, 1),
     handbrake: Boolean(raw?.handbrake),
+    boost: Boolean(raw?.boost),
     shiftUp: Boolean(raw?.shiftUp),
     shiftDown: Boolean(raw?.shiftDown),
     reset: Boolean(raw?.reset),

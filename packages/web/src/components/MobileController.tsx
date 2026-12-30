@@ -10,6 +10,7 @@ import {
   Wifi,
   WifiOff,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   ControlInput,
@@ -28,7 +29,7 @@ interface MobileControllerProps {
   onLeave: () => void;
 }
 
-type SteerMode = 'wheel' | 'buttons' | 'motion';
+type SteerMode = 'wheel' | 'buttons' | 'slider' | 'motion';
 
 export const MobileController: React.FC<MobileControllerProps> = ({ room, playerId, onLeave }) => {
   const [connected, setConnected] = useState(true);
@@ -47,6 +48,9 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
   const [gasPressed, setGasPressed] = useState(false);
   const [brakePressed, setBrakePressed] = useState(false);
   const [handbrakePressed, setHandbrakePressed] = useState(false);
+  const [isPortrait, setIsPortrait] = useState(
+    typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false
+  );
 
   // Refs for low-latency input streaming (30 Hz) without React re-render overhead
   const inputRef = useRef({
@@ -54,6 +58,7 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
     throttle: 0,
     brake: 0,
     handbrake: false,
+    boost: false,
     shiftUp: false,
     shiftDown: false,
     reset: false,
@@ -111,6 +116,24 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
     };
   }, [playerId, vibrateEnabled]);
 
+  // Attempt automatic landscape orientation lock & track portrait state
+  useEffect(() => {
+    const orientation = window.screen?.orientation as unknown as { lock?: (mode: string) => Promise<void> } | undefined;
+    orientation?.lock?.('landscape')?.catch?.(() => {
+      // iOS Safari & some browsers restrict programmatic lock; portrait overlay guides the user cleanly.
+    });
+    const checkPortrait = () => {
+      setIsPortrait(window.innerHeight > window.innerWidth);
+    };
+    checkPortrait();
+    window.addEventListener('resize', checkPortrait);
+    window.addEventListener('orientationchange', checkPortrait);
+    return () => {
+      window.removeEventListener('resize', checkPortrait);
+      window.removeEventListener('orientationchange', checkPortrait);
+    };
+  }, []);
+
   // Fixed 33 Hz input transmission loop
   useEffect(() => {
     const socket = getSocket();
@@ -136,10 +159,11 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
       const payload: ControlInput = {
         seq: seqRef.current++,
         timestamp: Date.now(),
-        steering: Math.max(-1, Math.min(1, inputRef.current.steering * (steerMode === 'motion' ? 1 : sensitivity))),
+        steering: Math.max(-1, Math.min(1, inputRef.current.steering * (steerMode === 'motion' || steerMode === 'slider' ? 1 : sensitivity))),
         throttle: inputRef.current.throttle,
         brake: inputRef.current.brake,
         handbrake: inputRef.current.handbrake,
+        boost: inputRef.current.boost,
         shiftUp: inputRef.current.shiftUp,
         shiftDown: inputRef.current.shiftDown,
         reset: inputRef.current.reset,
@@ -147,6 +171,7 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
       socket.emit('player:input', payload);
 
       // Clear edge-triggered actions
+      inputRef.current.boost = false;
       inputRef.current.shiftUp = false;
       inputRef.current.shiftDown = false;
       inputRef.current.reset = false;
@@ -154,6 +179,35 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
 
     return () => clearInterval(interval);
   }, [room.phase, steerMode, sensitivity]);
+
+  // Clear stuck inputs/pointers on orientation change, blur, or backgrounding
+  useEffect(() => {
+    const resetActiveInputs = () => {
+      wheelPointerIdRef.current = null;
+      btnLeftRef.current = false;
+      btnRightRef.current = false;
+      inputRef.current.steering = 0;
+      inputRef.current.throttle = 0;
+      inputRef.current.brake = 0;
+      inputRef.current.handbrake = false;
+      motionSmoothedRef.current = 0;
+      setVisualSteer(0);
+      setGasPressed(false);
+      setBrakePressed(false);
+      setHandbrakePressed(false);
+    };
+    const onVisibility = () => {
+      if (document.hidden) resetActiveInputs();
+    };
+    window.addEventListener('orientationchange', resetActiveInputs);
+    window.addEventListener('blur', resetActiveInputs);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('orientationchange', resetActiveInputs);
+      window.removeEventListener('blur', resetActiveInputs);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
 
   // Device orientation listener for motion steering
   useEffect(() => {
@@ -337,10 +391,32 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
       className="controller-root"
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* Non-blocking portrait hint */}
-      <div className="portrait-warning">
-        <Smartphone size={14} /> Rotate to landscape for two-handed racing control
-      </div>
+      {/* Automatic landscape requirement overlay when held upright */}
+      {isPortrait && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 120,
+            background: 'rgba(8, 11, 16, 0.96)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            textAlign: 'center',
+            padding: 28,
+            gap: 16,
+          }}
+        >
+          <Smartphone size={54} color="#f43f5e" style={{ transform: 'rotate(90deg)' }} />
+          <div className="display-font" style={{ fontSize: 30, fontWeight: 700, letterSpacing: '0.06em' }}>
+            ROTATE TO LANDSCAPE
+          </div>
+          <p style={{ fontSize: 14, color: 'var(--text-secondary)', maxWidth: 280 }}>
+            Turn your phone sideways to unlock the full two-handed steering wheel, pedals, and Nitro Boost controller.
+          </p>
+        </div>
+      )}
 
       {/* Reconnect overlay */}
       {!connected && (
@@ -428,6 +504,33 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
                 ▶
               </button>
             </div>
+          ) : steerMode === 'slider' ? (
+            <div style={{ width: '88%', display: 'flex', flexDirection: 'column', gap: 12, alignItems: 'center' }}>
+              <input
+                type="range"
+                min={-1}
+                max={1}
+                step={0.02}
+                value={visualSteer}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  inputRef.current.steering = v;
+                  setVisualSteer(v);
+                }}
+                onPointerUp={() => {
+                  inputRef.current.steering = 0;
+                  setVisualSteer(0);
+                }}
+                onTouchEnd={() => {
+                  inputRef.current.steering = 0;
+                  setVisualSteer(0);
+                }}
+                style={{ width: '100%', height: 34, accentColor: '#e11d48' }}
+              />
+              <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                Slide left / right — auto-centers on release
+              </div>
+            </div>
           ) : (
             <>
               <div
@@ -456,7 +559,7 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
             </>
           )}
 
-          {/* Quick mode switcher pill */}
+          {/* Quick well-arranged 4-mode controller switcher */}
           <div style={{ position: 'absolute', top: 8, left: 8, display: 'flex', gap: 4 }}>
             <button
               className={`chip ${steerMode === 'wheel' ? 'active' : ''}`}
@@ -473,6 +576,13 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
               L/R
             </button>
             <button
+              className={`chip ${steerMode === 'slider' ? 'active' : ''}`}
+              style={{ padding: '4px 8px', fontSize: 10 }}
+              onClick={() => setSteerMode('slider')}
+            >
+              Slider
+            </button>
+            <button
               className={`chip ${steerMode === 'motion' ? 'active' : ''}`}
               style={{ padding: '4px 8px', fontSize: 10 }}
               onClick={requestMotionPermission}
@@ -482,12 +592,39 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
           </div>
         </div>
 
-        {/* RIGHT: Pedals & Optional Handbrake/Gears */}
+        {/* RIGHT: Nitro Boost (5s + cooldown), Handbrake & Pedals */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minHeight: 0 }}>
           <div style={{ display: 'flex', gap: 8 }}>
             <button
+              className="btn btn-sm"
+              disabled={(myVehicle?.boostCooldownMs ?? 0) > 0 && !myVehicle?.boostActive}
+              style={{
+                flex: 1.35,
+                padding: '9px 10px',
+                fontSize: 12,
+                background: myVehicle?.boostActive
+                  ? 'linear-gradient(135deg, #38bdf8, #0284c7)'
+                  : (myVehicle?.boostCooldownMs ?? 0) > 0
+                  ? 'rgba(255,255,255,0.08)'
+                  : 'linear-gradient(135deg, #f59e0b, #ea580c)',
+                color: '#fff',
+                boxShadow: myVehicle?.boostActive ? '0 0 18px rgba(56,189,248,0.65)' : undefined,
+              }}
+              onPointerDown={() => {
+                inputRef.current.boost = true;
+                navigator.vibrate?.(45);
+              }}
+            >
+              <Zap size={14} />
+              {myVehicle?.boostActive
+                ? `BOOST ${(myVehicle.boostRemainingMs / 1000).toFixed(1)}s`
+                : (myVehicle?.boostCooldownMs ?? 0) > 0
+                ? `${Math.ceil((myVehicle?.boostCooldownMs ?? 0) / 1000)}s`
+                : 'NITRO 5s'}
+            </button>
+            <button
               className={`btn btn-sm ${handbrakePressed ? 'btn-primary' : 'btn-secondary'}`}
-              style={{ flex: 1, padding: '8px 10px', fontSize: 12 }}
+              style={{ flex: 0.9, padding: '8px 10px', fontSize: 11 }}
               onPointerDown={(e) => {
                 e.currentTarget.setPointerCapture(e.pointerId);
                 inputRef.current.handbrake = true;
@@ -502,7 +639,7 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
                 setHandbrakePressed(false);
               }}
             >
-              <Hand size={14} /> HANDBRAKE
+              <Hand size={13} /> DRIFT
             </button>
             {isManual && (
               <>
@@ -596,6 +733,9 @@ export const MobileController: React.FC<MobileControllerProps> = ({ room, player
                 </button>
                 <button className={`chip ${steerMode === 'buttons' ? 'active' : ''}`} onClick={() => setSteerMode('buttons')}>
                   L/R Buttons
+                </button>
+                <button className={`chip ${steerMode === 'slider' ? 'active' : ''}`} onClick={() => setSteerMode('slider')}>
+                  Precision Slider
                 </button>
                 <button className={`chip ${steerMode === 'motion' ? 'active' : ''}`} onClick={requestMotionPermission}>
                   Motion Tilt

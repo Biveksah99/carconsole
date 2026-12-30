@@ -10,6 +10,8 @@ import {
 import { clamp, updateLapAndCheckpoints } from './validation.js';
 
 export const PHYSICS_DT = 1 / 60;
+export const BOOST_DURATION_MS = 5000;
+export const BOOST_COOLDOWN_MS = 10000;
 const AIR_DENSITY = 1.225;
 const FRONTAL_AREA_M2 = 2.15;
 const GRAVITY = 9.81;
@@ -87,6 +89,11 @@ export function createInitialVehicleRuntime(
     finished: false,
     position: gridSlot + 1,
     isGrounded: true,
+    boostActive: false,
+    boostRemainingMs: 0,
+    boostCooldownMs: 0,
+    activeSkill: null,
+    skillRemainingMs: 0,
   };
 
   return {
@@ -240,9 +247,38 @@ export function simulateVehicle(
     }
   }
 
-  // Compute surface grip & drag
-  const surfaceGrip = SURFACE_GRIP[s.surface];
-  const surfaceDragMult = SURFACE_ROLLING_DRAG[s.surface];
+  // Update Nitro Boost timers (5s active -> 10s cooldown)
+  const dtMs = dt * 1000;
+  if (s.boostActive) {
+    s.boostRemainingMs = Math.max(0, s.boostRemainingMs - dtMs);
+    if (s.boostRemainingMs <= 0) {
+      s.boostActive = false;
+      s.boostCooldownMs = BOOST_COOLDOWN_MS;
+    }
+  } else if (s.boostCooldownMs > 0) {
+    s.boostCooldownMs = Math.max(0, s.boostCooldownMs - dtMs);
+  }
+
+  // Trigger Nitro Boost when requested and off cooldown
+  if (input.boost && !s.boostActive && s.boostCooldownMs <= 0 && !s.finished) {
+    s.boostActive = true;
+    s.boostRemainingMs = BOOST_DURATION_MS;
+  }
+
+  // Update active Skill pickup buff timer (4-6s)
+  if (s.activeSkill && s.skillRemainingMs > 0) {
+    s.skillRemainingMs = Math.max(0, s.skillRemainingMs - dtMs);
+    if (s.skillRemainingMs <= 0) {
+      s.activeSkill = null;
+    }
+  }
+
+  // Compute surface grip & drag (Super Grip skill overrides off-track penalties!)
+  const hasGripSkill = s.activeSkill === 'grip';
+  const hasTurboSkill = s.activeSkill === 'turbo';
+  const hasShieldSkill = s.activeSkill === 'shield';
+  const surfaceGrip = hasGripSkill ? Math.max(1.0, SURFACE_GRIP[s.surface]) * 1.35 : SURFACE_GRIP[s.surface];
+  const surfaceDragMult = hasGripSkill ? 0.92 : SURFACE_ROLLING_DRAG[s.surface];
 
   // Engine force & torque curve
   const activeGearRatio = s.gear > 0 ? spec.gearRatios[s.gear - 1] : s.gear === -1 ? -3.1 : 0;
@@ -266,17 +302,19 @@ export function simulateVehicle(
   if (s.gear > 0) {
     // Brief torque cut during shift for realism
     const shiftFactor = raceElapsedMs - runtime.lastShiftTimeMs < 90 ? 0.35 : 1.0;
-    const rawWheelTorque = spec.peakTorqueNm * torqueCurve * Math.abs(activeGearRatio) * spec.finalDrive * 0.84;
-    engineForce = (rawWheelTorque / wheelRadius) * throttle * shiftFactor;
+    const boostAccelMult = s.boostActive ? 1.36 : hasTurboSkill ? 1.24 : 1.0;
+    const rawWheelTorque = spec.peakTorqueNm * torqueCurve * Math.abs(activeGearRatio) * spec.finalDrive * 0.84 * boostAccelMult;
+    engineForce = (rawWheelTorque / wheelRadius) * Math.max(throttle, s.boostActive ? 0.88 : 0) * shiftFactor;
 
-    // Limit to realistic car top speed
-    const topSpeedMs = spec.topSpeedKmh / 3.6;
+    // Limit to realistic car top speed (expanded during Nitro Boost / Turbo skill)
+    const speedMult = s.boostActive ? 1.3 : hasTurboSkill ? 1.18 : 1.0;
+    const topSpeedMs = (spec.topSpeedKmh / 3.6) * speedMult;
     if (forwardSpeed > topSpeedMs * 0.94) {
       const fade = clamp((topSpeedMs * 1.04 - forwardSpeed) / (topSpeedMs * 0.1), 0, 1);
       engineForce *= fade;
     }
     // Traction control reduces wheelspin off-track or out of tight hairpins
-    if (assists.tractionControl && Math.abs(lateralSpeed) > 6.5) {
+    if (assists.tractionControl && Math.abs(lateralSpeed) > 6.5 && !hasGripSkill) {
       engineForce *= 0.82;
     }
   } else if (s.gear === -1) {
@@ -380,13 +418,44 @@ export function simulateVehicle(
 
     const vn = s.vx * normalX + s.vz * normalZ;
     if (vn < 0) {
-      const restitution = 0.34;
+      const restitution = hasShieldSkill ? 0.55 : 0.34;
       s.vx -= (1 + restitution) * vn * normalX;
       s.vz -= (1 + restitution) * vn * normalZ;
-      // Scrape friction along guardrail
-      s.vx *= 0.88;
-      s.vz *= 0.88;
+      if (!hasShieldSkill) {
+        s.vx *= 0.88;
+        s.vz *= 0.88;
+      }
       s.collisionIntensity = Math.max(s.collisionIntensity, clamp(-vn / 18, 0.15, 1.0));
+    }
+  }
+
+  // Track obstacle collisions (roadwork barriers, chicane blocks, slalom bollards)
+  for (const obs of track.obstacles) {
+    const odx = s.x - obs.x;
+    const odz = s.z - obs.z;
+    const minDist = CAR_COLLISION_RADIUS + obs.radius;
+    const d2 = odx * odx + odz * odz;
+    if (d2 < minDist * minDist && d2 > 1e-6) {
+      const d = Math.sqrt(d2);
+      const nx = odx / d;
+      const nz = odz / d;
+      const pen = minDist - d;
+      s.x += nx * pen;
+      s.z += nz * pen;
+
+      const vn = s.vx * nx + s.vz * nz;
+      if (vn < 0) {
+        const isSoft = obs.kind === 'bollard';
+        const bounce = hasShieldSkill ? 0.45 : isSoft ? 0.25 : 0.38;
+        s.vx -= (1 + bounce) * vn * nx;
+        s.vz -= (1 + bounce) * vn * nz;
+        if (!hasShieldSkill) {
+          const scrub = isSoft ? 0.92 : 0.78;
+          s.vx *= scrub;
+          s.vz *= scrub;
+        }
+        s.collisionIntensity = Math.max(s.collisionIntensity, clamp(-vn / 14, 0.25, 1.0));
+      }
     }
   }
 

@@ -1,4 +1,4 @@
-import { SurfaceType, TrackId } from './types.js';
+import { SkillType, SurfaceType, TrackId, TrackObstacle, TrackPickup } from './types.js';
 
 export interface Vec3 {
   x: number;
@@ -43,6 +43,8 @@ export interface TrackDefinition {
   barrierOffset: number;
   samples: TrackSample[];
   gridPositions: Array<{ x: number; y: number; z: number; heading: number }>;
+  obstacles: TrackObstacle[];
+  pickups: TrackPickup[];
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
 }
 
@@ -80,39 +82,41 @@ function cross(a: Vec3, b: Vec3): Vec3 {
 }
 
 /**
- * Solara Grand Prix Circuit — a fast, flowing closed circuit (~2.4 km)
- * featuring a wide main straight, sweeping elevation climbs, a flowing chicane,
- * a tight hairpin braking zone, and a double-apex final corner.
+ * Solara Grand Prix Circuit — expanded ~4.2 km high-speed coastal circuit
+ * featuring a long nitro main straight, sweeping cliffside climb, dangerous
+ * blind-crest S-chicane, ultra-tight hairpin braking zone, downhill corkscrew,
+ * and technical infield bends lined with risk/reward obstacles & skill pickups.
  */
 const SOLARA_CONTROL_POINTS: ControlPoint[] = [
-  // Start / Finish straight heading +Z
-  { x: 0, y: 0, z: -70, halfWidth: 10.5 },
-  { x: 0, y: 0, z: 0, halfWidth: 10.5 },
-  { x: 0, y: 0.4, z: 85, halfWidth: 10.5 },
-  { x: 0, y: 1.5, z: 165, halfWidth: 10.0 },
-  // Turn 1: fast sweeping right climb
-  { x: 32, y: 4.0, z: 225, halfWidth: 9.8, banking: -0.04 },
-  { x: 96, y: 7.2, z: 245, halfWidth: 9.6, banking: -0.05 },
-  { x: 162, y: 9.4, z: 222, halfWidth: 9.5, banking: -0.03 },
-  // Turn 2-3: flowing S-chicane over crest
-  { x: 195, y: 10.2, z: 168, halfWidth: 9.2 },
-  { x: 168, y: 9.0, z: 112, halfWidth: 9.2 },
-  { x: 205, y: 7.2, z: 58, halfWidth: 9.4 },
-  { x: 268, y: 4.8, z: 32, halfWidth: 9.6 },
-  // Back straight heading -Z / slightly outward
-  { x: 312, y: 2.8, z: -18, halfWidth: 10.0 },
-  { x: 308, y: 1.4, z: -102, halfWidth: 10.0 },
-  { x: 274, y: 0.8, z: -178, halfWidth: 9.8 },
-  // Heavy braking hairpin at bottom of valley
-  { x: 218, y: 0.4, z: -222, halfWidth: 10.2, banking: -0.04 },
-  { x: 162, y: 0.8, z: -206, halfWidth: 10.2, banking: -0.04 },
-  { x: 148, y: 2.4, z: -148, halfWidth: 9.5 },
-  // Technical infield bend
-  { x: 102, y: 3.8, z: -116, halfWidth: 9.4 },
-  { x: 46, y: 2.6, z: -144, halfWidth: 9.6 },
-  // Final fast corner onto main straight
-  { x: 8, y: 0.9, z: -158, halfWidth: 10.0, banking: -0.03 },
-  { x: -2, y: 0.2, z: -118, halfWidth: 10.5 },
+  // Long Start / Finish nitro straight heading +Z
+  { x: 0, y: 0, z: -110, halfWidth: 11.2 },
+  { x: 0, y: 0, z: 0, halfWidth: 11.2 },
+  { x: 0, y: 0.4, z: 130, halfWidth: 11.0 },
+  { x: 0, y: 1.8, z: 265, halfWidth: 10.6 },
+  // Turn 1: fast banked climbing sweeper
+  { x: 52, y: 5.5, z: 365, halfWidth: 10.2, banking: -0.05 },
+  { x: 155, y: 11.2, z: 405, halfWidth: 9.8, banking: -0.06 },
+  { x: 268, y: 15.8, z: 365, halfWidth: 9.5, banking: -0.04 },
+  // Dangerous blind-crest S-chicane
+  { x: 325, y: 18.0, z: 270, halfWidth: 9.0 },
+  { x: 268, y: 16.4, z: 175, halfWidth: 9.0 },
+  { x: 345, y: 12.8, z: 92, halfWidth: 9.4 },
+  { x: 445, y: 8.6, z: 58, halfWidth: 9.8, banking: -0.04 },
+  // High-speed coastal back straight
+  { x: 520, y: 4.5, z: -25, halfWidth: 10.6 },
+  { x: 530, y: 2.2, z: -165, halfWidth: 10.6 },
+  { x: 485, y: 1.0, z: -295, halfWidth: 10.0 },
+  // Tight hairpin braking zone at sea level
+  { x: 392, y: 0.3, z: -368, halfWidth: 10.4, banking: -0.05 },
+  { x: 295, y: 0.8, z: -340, halfWidth: 10.4, banking: -0.05 },
+  { x: 270, y: 3.6, z: -242, halfWidth: 9.4 },
+  // Technical downhill corkscrew complex
+  { x: 205, y: 7.5, z: -195, halfWidth: 9.0 },
+  { x: 138, y: 6.2, z: -262, halfWidth: 9.2 },
+  { x: 70, y: 3.2, z: -288, halfWidth: 9.6 },
+  // Fast final double-apex bend onto main straight
+  { x: 12, y: 1.1, z: -248, halfWidth: 10.4, banking: -0.04 },
+  { x: -4, y: 0.2, z: -178, halfWidth: 11.0 },
 ];
 
 function buildTrack(
@@ -270,18 +274,91 @@ function buildTrack(
     });
   }
 
+  // Place deterministic obstacles (roadwork chicanes & slalom bollards) for engaging risk/reward
+  const obstacles: TrackObstacle[] = [];
+  const obstacleSpecs: Array<{ t: number; lateralRatio: number; kind: TrackObstacle['kind']; radius: number; halfW: number; halfL: number }> = [
+    // Main straight slalom bollards (far enough from start grid)
+    { t: 0.08, lateralRatio: -0.52, kind: 'bollard', radius: 0.75, halfW: 0.6, halfL: 0.6 },
+    { t: 0.09, lateralRatio: 0.52, kind: 'bollard', radius: 0.75, halfW: 0.6, halfL: 0.6 },
+    // Chicane apex guard blocks
+    { t: 0.24, lateralRatio: 0.34, kind: 'chicane_block', radius: 1.5, halfW: 1.8, halfL: 0.7 },
+    { t: 0.31, lateralRatio: -0.34, kind: 'chicane_block', radius: 1.5, halfW: 1.8, halfL: 0.7 },
+    // Back straight roadwork chicane barriers
+    { t: 0.48, lateralRatio: -0.38, kind: 'barrier', radius: 1.7, halfW: 2.1, halfL: 0.75 },
+    { t: 0.51, lateralRatio: 0.38, kind: 'barrier', radius: 1.7, halfW: 2.1, halfL: 0.75 },
+    { t: 0.54, lateralRatio: 0.0, kind: 'bollard', radius: 0.8, halfW: 0.7, halfL: 0.7 },
+    // Hairpin exit caution bollards
+    { t: 0.68, lateralRatio: 0.48, kind: 'bollard', radius: 0.8, halfW: 0.7, halfL: 0.7 },
+    // Corkscrew challenge block
+    { t: 0.80, lateralRatio: -0.32, kind: 'chicane_block', radius: 1.5, halfW: 1.8, halfL: 0.7 },
+    { t: 0.86, lateralRatio: 0.36, kind: 'barrier', radius: 1.65, halfW: 2.0, halfL: 0.75 },
+  ];
+  obstacleSpecs.forEach((spec, idx) => {
+    const s = getSampleAtDistance(rotated, spec.t * totalLength, totalLength);
+    const lat = spec.lateralRatio * s.halfWidth;
+    obstacles.push({
+      id: `obs-${idx}`,
+      kind: spec.kind,
+      x: s.point.x + s.right.x * lat,
+      y: s.point.y + s.right.y * lat,
+      z: s.point.z + s.right.z * lat,
+      heading: Math.atan2(s.tangent.x, s.tangent.z),
+      radius: spec.radius,
+      halfWidth: spec.halfW,
+      halfLength: spec.halfL,
+    });
+  });
+
+  // Place glowing Skill / Power-Up Pickups (4-6s duration!) along risk/reward racing lines
+  const pickups: TrackPickup[] = [];
+  const skillMeta: Record<SkillType, { durationMs: number; label: string }> = {
+    turbo: { durationMs: 5000, label: 'TURBO SURGE' },
+    grip: { durationMs: 6000, label: 'SUPER GRIP' },
+    shield: { durationMs: 5000, label: 'SHIELD' },
+    cooldown: { durationMs: 4000, label: 'NITRO REFILL' },
+  };
+  const pickupSpecs: Array<{ t: number; lateralRatio: number; skill: SkillType }> = [
+    { t: 0.055, lateralRatio: 0.0, skill: 'turbo' },
+    { t: 0.145, lateralRatio: -0.35, skill: 'grip' },
+    { t: 0.22, lateralRatio: -0.4, skill: 'shield' },
+    { t: 0.34, lateralRatio: 0.3, skill: 'cooldown' },
+    { t: 0.43, lateralRatio: 0.0, skill: 'turbo' },
+    { t: 0.56, lateralRatio: -0.4, skill: 'shield' },
+    { t: 0.64, lateralRatio: 0.25, skill: 'grip' },
+    { t: 0.74, lateralRatio: -0.25, skill: 'cooldown' },
+    { t: 0.83, lateralRatio: 0.4, skill: 'turbo' },
+    { t: 0.92, lateralRatio: 0.0, skill: 'grip' },
+  ];
+  pickupSpecs.forEach((spec, idx) => {
+    const s = getSampleAtDistance(rotated, spec.t * totalLength, totalLength);
+    const lat = spec.lateralRatio * s.halfWidth;
+    const meta = skillMeta[spec.skill];
+    pickups.push({
+      id: `pickup-${idx}`,
+      skill: spec.skill,
+      x: s.point.x + s.right.x * lat,
+      y: s.point.y + s.right.y * lat + 1.05,
+      z: s.point.z + s.right.z * lat,
+      radius: 2.8,
+      durationMs: meta.durationMs,
+      label: meta.label,
+    });
+  });
+
   return {
     id,
     name,
     country,
     lengthMeters: Math.round(totalLength),
     checkpointCount,
-    halfWidth: 9.8,
-    curbWidth: 1.35,
-    barrierOffset: 17.0,
+    halfWidth: 10.2,
+    curbWidth: 1.45,
+    barrierOffset: 17.8,
     samples: rotated,
     gridPositions,
-    bounds: { minX: minX - 40, maxX: maxX + 40, minZ: minZ - 40, maxZ: maxZ + 40 },
+    obstacles,
+    pickups,
+    bounds: { minX: minX - 60, maxX: maxX + 60, minZ: minZ - 60, maxZ: maxZ + 60 },
   };
 }
 
@@ -293,7 +370,7 @@ function getSampleAtDistance(samples: TrackSample[], dist: number, totalLength: 
   return samples[0];
 }
 
-const SOLARA_GP = buildTrack('solara-gp', 'Solara Grand Prix', 'Riviera Coast', SOLARA_CONTROL_POINTS, 360, 12);
+const SOLARA_GP = buildTrack('solara-gp', 'Solara Grand Prix', 'Riviera Coast', SOLARA_CONTROL_POINTS, 520, 14);
 
 export const TRACKS: Record<TrackId, TrackDefinition> = {
   'solara-gp': SOLARA_GP,

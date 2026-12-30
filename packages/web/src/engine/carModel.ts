@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CarId, getCarColor, getCarSpec } from '@apex-grid/shared';
-import { createNumberDecalTexture, createSoftShadowTexture } from './textures';
+import { createNumberDecalTexture, createSoftShadowTexture, TrackTextureSet } from './textures';
 
 export interface CarMeshRig {
   root: THREE.Group;
@@ -13,10 +13,13 @@ export interface CarMeshRig {
   setColor: (colorId: string) => void;
   setNumber: (num: number) => void;
   setBrakeLight: (intensity: number) => void;
+  setBoostActive: (active: boolean, timeSec: number) => void;
+  setShieldActive: (active: boolean, timeSec: number) => void;
   dispose: () => void;
 }
 
 let sharedShadowTex: THREE.CanvasTexture | null = null;
+let sharedFlakeNormalTex: THREE.CanvasTexture | null = null;
 
 function getShadowTex(): THREE.CanvasTexture {
   if (!sharedShadowTex) sharedShadowTex = createSoftShadowTexture();
@@ -24,10 +27,53 @@ function getShadowTex(): THREE.CanvasTexture {
 }
 
 /**
+ * Procedural Clearcoat Metallic Micro-Flake Normal Map:
+ * Creates thousands of tiny randomly tilted aluminum/pearl paint flakes
+ * that sparkle crisply beneath the clearcoat layer under HDR sunlight.
+ */
+function getMetallicFlakeNormalTex(): THREE.CanvasTexture {
+  if (sharedFlakeNormalTex) return sharedFlakeNormalTex;
+  const size = 128;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  const img = ctx.createImageData(size, size);
+  let seed = 9001;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  for (let i = 0; i < size * size; i++) {
+    const isFlake = rand() > 0.62;
+    const nx = isFlake ? (rand() - 0.5) * 0.42 : 0;
+    const ny = isFlake ? (rand() - 0.5) * 0.42 : 0;
+    const nz = Math.sqrt(Math.max(0.01, 1 - nx * nx - ny * ny));
+    img.data[i * 4] = Math.round((nx * 0.5 + 0.5) * 255);
+    img.data[i * 4 + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+    img.data[i * 4 + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+    img.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(6, 6);
+  tex.needsUpdate = true;
+  sharedFlakeNormalTex = tex;
+  return tex;
+}
+
+/**
  * Builds a sleek, multi-part aerodynamic sports car mesh oriented with nose toward +Z.
  * Distinct silhouettes for apex-coupe, gt-thunder, and stratos-rs.
  */
-export function buildSportsCarRig(carId: CarId, colorId: string, playerNumber = 7): CarMeshRig {
+export function buildSportsCarRig(
+  carId: CarId,
+  colorId: string,
+  playerNumber = 7,
+  textures?: TrackTextureSet
+): CarMeshRig {
   const spec = getCarSpec(carId);
   const colorOpt = getCarColor(colorId);
 
@@ -40,81 +86,95 @@ export function buildSportsCarRig(carId: CarId, colorId: string, playerNumber = 
   const halfW = width * 0.5;
   const halfL = length * 0.5;
 
-  // Metallic clearcoat automotive paint
+  // Metallic clearcoat flake automotive paint (custom micro-flake normal + clearcoat sheen)
   const paintMaterial = new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(colorOpt.hex),
-    metalness: colorOpt.metallic,
-    roughness: colorOpt.roughness,
+    metalness: Math.min(1, colorOpt.metallic + 0.14),
+    roughness: Math.max(0.16, colorOpt.roughness * 0.9),
+    normalMap: getMetallicFlakeNormalTex(),
+    normalScale: new THREE.Vector2(0.18, 0.18),
     clearcoat: 1.0,
-    clearcoatRoughness: 0.06,
+    clearcoatRoughness: 0.035,
     reflectivity: 1.0,
-    envMapIntensity: 1.45,
+    iridescence: 0.14,
+    iridescenceIOR: 1.38,
+    envMapIntensity: 1.95,
   });
 
   const darkTrimMat = new THREE.MeshStandardMaterial({
-    color: 0x16191f,
-    metalness: 0.35,
-    roughness: 0.52,
+    color: 0x14171d,
+    metalness: 0.42,
+    roughness: 0.46,
+    envMapIntensity: 1.2,
   });
 
-  const carbonMat = new THREE.MeshStandardMaterial({
-    color: 0x1b1e24,
-    metalness: 0.45,
-    roughness: 0.36,
+  const carbonMat = new THREE.MeshPhysicalMaterial({
+    color: 0x262a33,
+    map: textures?.carbonMap ?? null,
+    normalMap: textures?.carbonNormalMap ?? null,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    metalness: 0.35,
+    roughness: 0.34,
+    clearcoat: 0.85,
+    clearcoatRoughness: 0.14,
+    envMapIntensity: 1.45,
   });
 
   const glassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0b1220,
-    metalness: 0.15,
-    roughness: 0.05,
-    transmission: 0.18,
+    color: 0x0a1322,
+    metalness: 0.12,
+    roughness: 0.04,
     transparent: true,
-    opacity: 0.88,
+    opacity: 0.86,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.03,
-    envMapIntensity: 1.8,
+    clearcoatRoughness: 0.02,
+    reflectivity: 1.0,
+    envMapIntensity: 2.35,
   });
 
   const headlightMat = new THREE.MeshStandardMaterial({
-    color: 0xf4f8ff,
-    emissive: 0xdbeafe,
-    emissiveIntensity: 1.6,
-    roughness: 0.1,
+    color: 0xffffff,
+    emissive: 0xe6f2ff,
+    emissiveIntensity: 2.4,
+    roughness: 0.08,
     metalness: 0.2,
   });
 
   const brakeLightMaterial = new THREE.MeshStandardMaterial({
     color: 0x6b0b12,
     emissive: 0xff1e27,
-    emissiveIntensity: 0.35,
-    roughness: 0.15,
+    emissiveIntensity: 0.55,
+    roughness: 0.12,
     metalness: 0.1,
   });
 
   const tireMat = new THREE.MeshStandardMaterial({
-    color: 0x17181c,
-    roughness: 0.88,
-    metalness: 0.05,
+    color: 0x141519,
+    roughness: 0.9,
+    metalness: 0.04,
+    envMapIntensity: 0.65,
   });
 
   const rimMat = new THREE.MeshStandardMaterial({
-    color: 0xcbd2db,
-    roughness: 0.22,
-    metalness: 0.9,
-    envMapIntensity: 1.4,
+    color: 0xd9dfe7,
+    roughness: 0.16,
+    metalness: 0.94,
+    envMapIntensity: 1.85,
   });
 
   const caliperColor = colorOpt.id === 'corsa-red' ? 0xf59e0b : 0xdc2626;
   const caliperMat = new THREE.MeshStandardMaterial({
     color: caliperColor,
-    roughness: 0.3,
-    metalness: 0.5,
+    roughness: 0.26,
+    metalness: 0.58,
+    envMapIntensity: 1.2,
   });
 
   const exhaustMat = new THREE.MeshStandardMaterial({
-    color: 0x9aa4b2,
-    roughness: 0.24,
-    metalness: 0.95,
+    color: 0xaab4c2,
+    roughness: 0.2,
+    metalness: 0.96,
+    envMapIntensity: 1.65,
   });
 
   // Soft contact shadow directly under car for grounded realism
@@ -287,14 +347,47 @@ export function buildSportsCarRig(carId: CarId, colorId: string, playerNumber = 
   tailBar.position.set(0, carId === 'stratos-rs' ? 0.62 : 0.7, -halfL + 0.02);
   bodyGroup.add(tailBar);
 
-  // Quad/Dual exhaust pipes
+  // Quad/Dual exhaust pipes + Nitro Boost glowing flame cones
   const exhaustOffsets = carId === 'stratos-rs' ? [-0.24, -0.1, 0.1, 0.24] : [-0.46, 0.46];
+  const boostFlames: THREE.Mesh[] = [];
+  const boostFlameMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.85,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const boostFlameGeo = new THREE.ConeGeometry(0.12, 1.35, 10);
+  boostFlameGeo.rotateX(-Math.PI / 2);
+
   for (const ex of exhaustOffsets) {
     const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.052, 0.18, 12), exhaustMat);
     pipe.rotation.x = Math.PI / 2;
     pipe.position.set(ex, 0.28, -halfL - 0.04);
     bodyGroup.add(pipe);
+
+    const flame = new THREE.Mesh(boostFlameGeo, boostFlameMat);
+    flame.position.set(ex, 0.28, -halfL - 0.72);
+    flame.visible = false;
+    bodyGroup.add(flame);
+    boostFlames.push(flame);
   }
+
+  // Shield Skill glowing energy aura bubble
+  const shieldGeo = new THREE.SphereGeometry(Math.max(halfW, halfL) * 0.96, 20, 14);
+  shieldGeo.scale(0.68, 0.42, 1.06);
+  const shieldMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.18,
+    wireframe: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const shieldMesh = new THREE.Mesh(shieldGeo, shieldMat);
+  shieldMesh.position.y = 0.65;
+  shieldMesh.visible = false;
+  bodyGroup.add(shieldMesh);
 
   // Racing number decals (hood + both doors)
   const decalTex = createNumberDecalTexture(playerNumber, colorOpt.hex);
@@ -407,12 +500,34 @@ export function buildSportsCarRig(carId: CarId, colorId: string, playerNumber = 
     brakeLightMaterial.emissiveIntensity = 0.35 + intensity * 3.6;
   };
 
+  const setBoostActive = (active: boolean, timeSec: number) => {
+    const pulse = 0.85 + Math.sin(timeSec * 38) * 0.28;
+    for (const f of boostFlames) {
+      f.visible = active;
+      if (active) {
+        f.scale.set(1, 1, pulse);
+      }
+    }
+    boostFlameMat.color.setHex(Math.sin(timeSec * 24) > 0 ? 0x38bdf8 : 0xfbbf24);
+  };
+
+  const setShieldActive = (active: boolean, timeSec: number) => {
+    shieldMesh.visible = active;
+    if (active) {
+      shieldMesh.rotation.y = timeSec * 1.4;
+      shieldMat.opacity = 0.14 + Math.sin(timeSec * 8) * 0.06;
+    }
+  };
+
   const dispose = () => {
+    const seenMats = new Set<THREE.Material>();
     root.traverse((obj) => {
       if (obj instanceof THREE.Mesh) {
         obj.geometry.dispose();
         const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
         for (const m of mats) {
+          if (seenMats.has(m)) continue;
+          seenMats.add(m);
           if (m instanceof THREE.MeshBasicMaterial && m.map && m.map !== getShadowTex()) {
             m.map.dispose();
           }
@@ -433,6 +548,8 @@ export function buildSportsCarRig(carId: CarId, colorId: string, playerNumber = 
     setColor,
     setNumber,
     setBrakeLight,
+    setBoostActive,
+    setShieldActive,
     dispose,
   };
 }

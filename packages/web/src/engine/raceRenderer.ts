@@ -1,4 +1,10 @@
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { CSM } from 'three/examples/jsm/csm/CSM.js';
 import {
   CarId,
   getCarColor,
@@ -9,6 +15,8 @@ import {
   VehicleState,
 } from '@apex-grid/shared';
 import { buildSportsCarRig, CarMeshRig } from './carModel';
+import { createHDRIEnvironment, HDRIEnvironment } from './hdri';
+import { GodRaysScreenShader, HeatHazeShader, SpeedMotionBlurShader } from './shaders';
 import { createTrackTextures, TrackTextureSet } from './textures';
 import { buildTrackEnvironment, TrackEnvironment } from './trackScene';
 
@@ -37,6 +45,7 @@ interface CarEntry {
   target: VehicleState;
   current: VehicleState;
   lastSmokeAt: number;
+  lastGear: number;
 }
 
 export interface RaceRendererCallbacks {
@@ -44,12 +53,93 @@ export interface RaceRendererCallbacks {
   onWebglError?: (message: string) => void;
 }
 
+/**
+ * Custom cinematic filmic color grading shader:
+ * - Subtle S-curve contrast
+ * - Split toning (cool slate-blue shadows, warm golden-amber highlights)
+ * - Natural vibrance & saturation lift
+ * - Gentle edge vignette
+ * - Subtle dithering to prevent sky gradient banding
+ */
+const ColorGradingShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uContrast: { value: 1.07 },
+    uSaturation: { value: 1.14 },
+    uExposure: { value: 1.02 },
+    uVignette: { value: 0.28 },
+    uShadowTint: { value: new THREE.Color('#131e30') },
+    uHighlightTint: { value: new THREE.Color('#fff2dc') },
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform float uContrast;
+    uniform float uSaturation;
+    uniform float uExposure;
+    uniform float uVignette;
+    uniform vec3 uShadowTint;
+    uniform vec3 uHighlightTint;
+    varying vec2 vUv;
+
+    float rand(vec2 co) {
+      return fract(sin(dot(co, vec2(12.9898, 78.233))) * 43758.5453);
+    }
+
+    void main() {
+      vec4 texel = texture2D(tDiffuse, vUv);
+      vec3 col = texel.rgb * uExposure;
+
+      // Luminance for split toning & saturation
+      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+
+      // Subtle cool-shadow / warm-highlight split toning
+      vec3 shadowColor = col + (uShadowTint - vec3(0.1)) * 0.14 * (1.0 - smoothstep(0.0, 0.45, luma));
+      vec3 toned = shadowColor * mix(vec3(1.0), uHighlightTint, smoothstep(0.45, 1.2, luma) * 0.18);
+
+      // Gentle S-curve contrast in linear-ish space
+      toned = max(vec3(0.0), (toned - 0.18) * uContrast + 0.18);
+
+      // Vibrance / Saturation boost (preserves neutrals, lifts paint pops)
+      float newLuma = dot(toned, vec3(0.2126, 0.7152, 0.0722));
+      toned = mix(vec3(newLuma), toned, uSaturation);
+
+      // Soft cinematic vignette
+      vec2 centered = vUv - 0.5;
+      float vig = 1.0 - smoothstep(0.38, 0.92, length(centered) * 1.15);
+      toned *= mix(1.0 - uVignette, 1.0, vig);
+
+      // Subtle anti-banding dither
+      toned += (rand(vUv) - 0.5) * 0.004;
+
+      gl_FragColor = vec4(max(vec3(0.0), toned), texel.a);
+    }
+  `,
+};
+
 export class RaceRenderer {
   private container: HTMLElement;
   private renderer!: THREE.WebGLRenderer;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private godRaysPass: ShaderPass | null = null;
+  private heatHazePass: ShaderPass | null = null;
+  private motionBlurPass: ShaderPass | null = null;
+  private colorPass: ShaderPass | null = null;
+  private csm: CSM | null = null;
+  private cubeRenderTarget: THREE.WebGLCubeRenderTarget | null = null;
+  private cubeCamera: THREE.CubeCamera | null = null;
+  private lastCubeUpdateAt = 0;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private textures!: TrackTextureSet;
+  private hdri!: HDRIEnvironment;
   private trackEnv!: TrackEnvironment;
   private cars = new Map<string, CarEntry>();
   private showcaseGroup = new THREE.Group();
@@ -57,35 +147,46 @@ export class RaceRenderer {
   private sunLight!: THREE.DirectionalLight;
   private animFrameId: number | null = null;
   private lastFrameTs = 0;
+  private elapsedSec = 0;
   private quality: GraphicsQuality = 'high';
   private cameraMode: CameraMode = 'broadcast';
   private mode: 'showcase' | 'race' = 'showcase';
-  private currentCamPos = new THREE.Vector3(0, 26, -32);
-  private currentLookAt = new THREE.Vector3(0, 0, 10);
+  private currentCamPos = new THREE.Vector3(0, 12, -26);
+  private currentLookAt = new THREE.Vector3(0, 0.8, -4);
   private playerMap = new Map<string, PlayerInfo>();
   private latestSnapshot: RaceSnapshot | null = null;
   private showcaseAngle = 0;
   private callbacks: RaceRendererCallbacks;
   private disposed = false;
   private labelThrottle = 0;
-  private pmremRT: THREE.WebGLRenderTarget | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+
+  // GTA-style interactive mouse orbit state (smooth auto-recenter when idle)
+  private orbitYawOffset = 0;
+  private orbitPitchOffset = 0;
+  private isDraggingCam = false;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private lastOrbitInteractAt = 0;
 
   constructor(container: HTMLElement, callbacks: RaceRendererCallbacks = {}, trackId: TrackId = 'solara-gp') {
     this.container = container;
     this.callbacks = callbacks;
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#b8d1ee');
-    this.scene.fog = new THREE.FogExp2('#c9dcef', 0.00145);
+    this.scene.background = new THREE.Color('#c8d9eb');
+    // Golden-hour warm atmospheric volumetric fog (tuned so track ahead stays crisp)
+    this.scene.fog = new THREE.FogExp2('#dfcdb8', 0.00145);
 
     const w = Math.max(1, container.clientWidth);
     const h = Math.max(1, container.clientHeight);
-    this.camera = new THREE.PerspectiveCamera(52, w / h, 0.5, 1600);
+    this.camera = new THREE.PerspectiveCamera(52, w / h, 0.4, 1800);
     this.camera.position.copy(this.currentCamPos);
 
     try {
       this.renderer = new THREE.WebGLRenderer({
         antialias: true,
         powerPreference: 'high-performance',
+        stencil: false,
       });
     } catch {
       callbacks.onWebglError?.('WebGL is unavailable or disabled in this browser.');
@@ -94,87 +195,173 @@ export class RaceRenderer {
 
     this.renderer.setSize(w, h);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    // Soft shadows (PCFSoftShadowMap + tuned radius/bias/normalBias)
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.04;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(this.renderer.domElement);
 
-    // Build procedural PMREM studio/sky environment for metallic car clearcoat reflections
-    this.setupEnvironmentReflections();
+    // 1. True procedural golden-hour HDRI environment lighting
+    this.hdri = createHDRIEnvironment(this.renderer);
+    this.scene.environment = this.hdri.envMap;
 
-    // Lighting rig (Riviera golden-hour crisp sunlight + hemisphere bounce)
-    const hemi = new THREE.HemisphereLight('#d6eaff', '#536847', 0.85);
+    // 2. Lighting rig matched to HDRI sun vector
+    const hemi = new THREE.HemisphereLight('#c8e1ff', '#5d5742', 0.78);
     this.scene.add(hemi);
 
-    this.sunLight = new THREE.DirectionalLight('#fff4de', 2.4);
-    this.sunLight.position.set(160, 145, 190);
+    this.sunLight = new THREE.DirectionalLight('#ffefd4', 2.85);
+    this.sunLight.position.copy(this.hdri.sunDirection).multiplyScalar(140);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
-    this.sunLight.shadow.camera.near = 20;
-    this.sunLight.shadow.camera.far = 650;
-    const d = 140;
+    this.sunLight.shadow.camera.near = 15;
+    this.sunLight.shadow.camera.far = 380;
+    const d = 62;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.bias = -0.00035;
+    this.sunLight.shadow.normalBias = 0.035;
+    this.sunLight.shadow.radius = 3.5;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    // Soft rim fill light from opposite horizon
-    const fillLight = new THREE.DirectionalLight('#9bc4f2', 0.55);
-    fillLight.position.set(-120, 48, -140);
-    this.scene.add(fillLight);
+    // Cool sky rim fill light from opposite horizon for crisp car silhouette separation
+    const rimFill = new THREE.DirectionalLight('#8cb8f0', 0.62);
+    rimFill.position.copy(this.hdri.sunDirection).multiplyScalar(-100);
+    rimFill.position.y = 55;
+    this.scene.add(rimFill);
 
-    // Textures & complete Solara GP circuit
+    // 2b. Cascaded Shadow Maps (CSM) for razor-sharp shadows across the 4.2 km circuit
+    try {
+      this.csm = new CSM({
+        maxFar: 260,
+        cascades: 3,
+        mode: 'practical',
+        parent: this.scene,
+        shadowMapSize: 1024,
+        lightDirection: this.hdri.sunDirection.clone().negate().normalize(),
+        camera: this.camera,
+      });
+      this.csm.fade = true;
+      for (const l of this.csm.lights) {
+        l.intensity = 1.15;
+        l.color.set('#ffefd4');
+      }
+      // Avoid double-brightening alongside CSM directional lights
+      this.sunLight.intensity = 1.25;
+      this.sunLight.castShadow = false;
+    } catch {
+      this.csm = null;
+    }
+
+    // 2c. Dynamic CubeCamera Reflection probe for live car bodywork reflections
+    this.cubeRenderTarget = new THREE.WebGLCubeRenderTarget(128, {
+      generateMipmaps: true,
+      minFilter: THREE.LinearMipmapLinearFilter,
+      type: THREE.HalfFloatType,
+    });
+    this.cubeCamera = new THREE.CubeCamera(0.8, 950, this.cubeRenderTarget);
+    this.scene.add(this.cubeCamera);
+
+    // 3. PBR texture sets & complete Solara GP circuit (with Planar Reflections + Volumetric Fog + Particles)
     this.textures = createTrackTextures();
     const track = getTrack(trackId);
     this.trackEnv = buildTrackEnvironment(track, this.textures);
     this.scene.add(this.trackEnv.group);
 
-    // Home screen showcase trio parked on start/finish grid
+    // 4. Home screen showcase trio parked on the wet-sheen reflective start grid
     this.buildShowcaseCars();
     this.scene.add(this.showcaseGroup);
 
+    // 5. Post-Processing Color Grading + subtle UnrealBloom pipeline
+    this.setupPostProcessing(w, h);
+
+    // Bind listeners for resize, rotation, and GTA-style camera drag
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('orientationchange', this.handleResize);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.handleResize());
+      this.resizeObserver.observe(container);
+    }
+
+    const dom = this.renderer.domElement;
+    dom.style.touchAction = 'none';
+    dom.addEventListener('pointerdown', this.handlePointerDown);
+    window.addEventListener('pointermove', this.handlePointerMove);
+    window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('pointercancel', this.handlePointerUp);
+
     this.lastFrameTs = performance.now();
     this.loop(this.lastFrameTs);
   }
 
-  private setupEnvironmentReflections(): void {
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    const envScene = new THREE.Scene();
-    envScene.background = new THREE.Color('#9cbde0');
+  private setupPostProcessing(w: number, h: number): void {
+    try {
+      const composer = new EffectComposer(this.renderer);
+      const renderPass = new RenderPass(this.scene, this.camera);
+      composer.addPass(renderPass);
 
-    // Warm sun patch & bright horizon strips for convincing paint reflections
-    const sunPatch = new THREE.Mesh(
-      new THREE.SphereGeometry(6, 12, 12),
-      new THREE.MeshBasicMaterial({ color: '#fff8e1' })
-    );
-    sunPatch.position.set(18, 16, 18);
-    envScene.add(sunPatch);
+      const bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.24, 0.48, 0.92);
+      composer.addPass(bloomPass);
 
-    const skyPanel = new THREE.Mesh(
-      new THREE.PlaneGeometry(60, 20),
-      new THREE.MeshBasicMaterial({ color: '#e8f2ff', side: THREE.DoubleSide })
-    );
-    skyPanel.position.set(0, 20, -14);
-    skyPanel.rotation.x = Math.PI / 2;
-    envScene.add(skyPanel);
+      const godRaysPass = new ShaderPass(GodRaysScreenShader);
+      composer.addPass(godRaysPass);
 
-    const groundPanel = new THREE.Mesh(
-      new THREE.PlaneGeometry(80, 80),
-      new THREE.MeshBasicMaterial({ color: '#394638', side: THREE.DoubleSide })
-    );
-    groundPanel.position.y = -6;
-    groundPanel.rotation.x = Math.PI / 2;
-    envScene.add(groundPanel);
+      const heatHazePass = new ShaderPass(HeatHazeShader);
+      composer.addPass(heatHazePass);
 
-    this.pmremRT = pmrem.fromScene(envScene, 0.04);
-    this.scene.environment = this.pmremRT.texture;
-    pmrem.dispose();
+      const motionBlurPass = new ShaderPass(SpeedMotionBlurShader);
+      composer.addPass(motionBlurPass);
+
+      const colorPass = new ShaderPass(ColorGradingShader);
+      composer.addPass(colorPass);
+
+      const outputPass = new OutputPass();
+      composer.addPass(outputPass);
+
+      this.composer = composer;
+      this.bloomPass = bloomPass;
+      this.godRaysPass = godRaysPass;
+      this.heatHazePass = heatHazePass;
+      this.motionBlurPass = motionBlurPass;
+      this.colorPass = colorPass;
+    } catch {
+      // Fallback gracefully to direct renderer output if postprocessing fails
+      this.composer = null;
+      this.bloomPass = null;
+      this.godRaysPass = null;
+      this.heatHazePass = null;
+      this.motionBlurPass = null;
+      this.colorPass = null;
+    }
   }
+
+  private handlePointerDown = (e: PointerEvent): void => {
+    if (this.mode !== 'race' || this.cameraMode !== 'leader') return;
+    if (e.button !== 0) return;
+    this.isDraggingCam = true;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    this.lastOrbitInteractAt = performance.now();
+  };
+
+  private handlePointerMove = (e: PointerEvent): void => {
+    if (!this.isDraggingCam) return;
+    const dx = e.clientX - this.lastPointerX;
+    const dy = e.clientY - this.lastPointerY;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    this.orbitYawOffset -= dx * 0.0055;
+    this.orbitPitchOffset = Math.max(-0.18, Math.min(0.48, this.orbitPitchOffset + dy * 0.004));
+    this.lastOrbitInteractAt = performance.now();
+  };
+
+  private handlePointerUp = (): void => {
+    this.isDraggingCam = false;
+  };
 
   private buildShowcaseCars(): void {
     const lineup: Array<{ carId: CarId; colorId: string; num: number; x: number; z: number; h: number }> = [
@@ -183,7 +370,7 @@ export class RaceRenderer {
       { carId: 'gt-thunder', colorId: 'solar-gold', num: 44, x: 4.2, z: -9.5, h: -0.05 },
     ];
     for (const item of lineup) {
-      const rig = buildSportsCarRig(item.carId, item.colorId, item.num);
+      const rig = buildSportsCarRig(item.carId, item.colorId, item.num, this.textures);
       rig.root.position.set(item.x, 0.05, item.z);
       rig.root.rotation.y = item.h;
       this.showcaseGroup.add(rig.root);
@@ -197,10 +384,14 @@ export class RaceRenderer {
     for (const c of this.cars.values()) {
       c.rig.root.visible = mode === 'race';
     }
+    this.orbitYawOffset = 0;
+    this.orbitPitchOffset = 0;
   }
 
   setCameraMode(camMode: CameraMode): void {
     this.cameraMode = camMode;
+    this.orbitYawOffset = 0;
+    this.orbitPitchOffset = 0;
   }
 
   getCameraMode(): CameraMode {
@@ -214,15 +405,19 @@ export class RaceRenderer {
       this.renderer.setPixelRatio(1);
       this.renderer.shadowMap.enabled = false;
       this.sunLight.castShadow = false;
+      this.trackEnv.setReflectionsEnabled(false);
     } else if (quality === 'medium') {
       this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.35));
       this.renderer.shadowMap.enabled = true;
       this.sunLight.castShadow = true;
+      this.trackEnv.setReflectionsEnabled(true);
     } else {
       this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
       this.renderer.shadowMap.enabled = true;
       this.sunLight.castShadow = true;
+      this.trackEnv.setReflectionsEnabled(true);
     }
+    this.handleResize();
   }
 
   syncPlayers(players: PlayerInfo[]): void {
@@ -235,10 +430,9 @@ export class RaceRenderer {
       const existing = this.cars.get(p.id);
       if (existing) {
         if (existing.carId !== p.carId) {
-          // Rebuild rig if player changed car model
           this.scene.remove(existing.rig.root);
           existing.rig.dispose();
-          const newRig = buildSportsCarRig(p.carId, p.colorId, p.number);
+          const newRig = buildSportsCarRig(p.carId, p.colorId, p.number, this.textures);
           newRig.root.visible = this.mode === 'race';
           this.scene.add(newRig.root);
           existing.rig = newRig;
@@ -258,7 +452,6 @@ export class RaceRenderer {
       }
     }
 
-    // Remove disconnected/left players
     for (const [id, entry] of this.cars.entries()) {
       if (!activeIds.has(id)) {
         this.scene.remove(entry.rig.root);
@@ -279,7 +472,7 @@ export class RaceRenderer {
         const carId: CarId = p?.carId ?? 'stratos-rs';
         const colorId = p?.colorId ?? 'corsa-red';
         const num = p?.number ?? v.position;
-        const rig = buildSportsCarRig(carId, colorId, num);
+        const rig = buildSportsCarRig(carId, colorId, num, this.textures);
         rig.root.position.set(v.x, v.y, v.z);
         rig.root.rotation.y = v.heading;
         rig.root.visible = this.mode === 'race';
@@ -293,15 +486,22 @@ export class RaceRenderer {
           target: { ...v },
           current: { ...v },
           lastSmokeAt: 0,
+          lastGear: v.gear,
         };
         this.cars.set(v.playerId, entry);
       } else {
+        // Trigger subtle fiery exhaust backfire pop on upshift/downshift at speed
+        if (v.gear !== entry.lastGear && v.speedKmh > 45) {
+          const rx = v.x - Math.sin(v.heading) * 2.25;
+          const rz = v.z - Math.cos(v.heading) * 2.25;
+          this.trackEnv.particleSystem.emitExhaustPop(rx, v.y, rz, v.vx, v.vz);
+        }
+        entry.lastGear = v.gear;
         entry.target = { ...v };
       }
 
-      // Emit collision sparks on impact
-      if (v.collisionIntensity > 0.32) {
-        this.trackEnv.particleSystem.emitSparks(v.x, v.y, v.z, Math.ceil(v.collisionIntensity * 9));
+      if (v.collisionIntensity > 0.28) {
+        this.trackEnv.particleSystem.emitSparks(v.x, v.y, v.z, Math.ceil(v.collisionIntensity * 12));
       }
     }
   }
@@ -313,6 +513,12 @@ export class RaceRenderer {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    if (this.composer) {
+      this.composer.setSize(w, h);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.resolution.set(w, h);
+    }
   };
 
   private lerpAngle(a: number, b: number, t: number): number {
@@ -328,18 +534,72 @@ export class RaceRenderer {
 
     const dt = Math.min(0.05, Math.max(0.001, (ts - this.lastFrameTs) / 1000));
     this.lastFrameTs = ts;
+    this.elapsedSec += dt;
 
     if (this.mode === 'showcase') {
       this.updateShowcaseCamera(dt);
     } else {
       this.updateCars(dt, ts);
-      this.updateSharedCamera(dt);
+      this.updateSharedCamera(dt, ts);
     }
 
-    this.trackEnv.particleSystem.update(dt);
-    this.renderer.render(this.scene, this.camera);
+    this.trackEnv.updateAtmosphere(this.elapsedSec, this.camera.position);
+    if (this.latestSnapshot?.pickups) {
+      this.trackEnv.syncPickups(this.latestSnapshot.pickups, this.elapsedSec);
+    }
+    this.trackEnv.particleSystem.update(dt, this.elapsedSec, this.camera.position);
 
-    // Update floating 2D player name labels at ~30 Hz
+    // Update Cascaded Shadow Maps
+    if (this.csm) {
+      this.csm.update();
+    }
+
+    // Throttled real-time Dynamic Reflection (CubeCamera) around active hero car
+    if (this.quality === 'high' && this.cubeCamera && this.cubeRenderTarget && ts - this.lastCubeUpdateAt > 260) {
+      this.lastCubeUpdateAt = ts;
+      const focusEntry = this.mode === 'race' ? Array.from(this.cars.values()).find((e) => e.current.position === 1) : null;
+      if (focusEntry) {
+        this.cubeCamera.position.set(focusEntry.current.x, focusEntry.current.y + 1.2, focusEntry.current.z);
+        focusEntry.rig.root.visible = false;
+        this.cubeCamera.update(this.renderer, this.scene);
+        focusEntry.rig.root.visible = true;
+        focusEntry.rig.paintMaterial.envMap = this.cubeRenderTarget.texture;
+      } else if (this.mode === 'showcase' && this.showcaseRigs[0]) {
+        this.cubeCamera.position.set(0, 1.4, -4);
+        this.showcaseGroup.visible = false;
+        this.cubeCamera.update(this.renderer, this.scene);
+        this.showcaseGroup.visible = true;
+        for (const rig of this.showcaseRigs) {
+          rig.paintMaterial.envMap = this.cubeRenderTarget.texture;
+        }
+      }
+    }
+
+    // Drive dynamic screen-space God Rays, Heat Haze Distortion, and Speed Motion Blur
+    if (this.composer && this.quality !== 'low') {
+      const hero = this.mode === 'race' ? Array.from(this.cars.values()).find((e) => e.current.position === 1)?.current : undefined;
+      const speedNorm = hero ? Math.min(1, hero.speedKmh / 240) : 0;
+      const isBoost = Boolean(hero?.boostActive);
+
+      if (this.godRaysPass) {
+        const sunProj = this.hdri.sunDirection.clone().multiplyScalar(500).add(this.camera.position).project(this.camera);
+        const visibleInFront = sunProj.z < 1;
+        this.godRaysPass.uniforms.uSunScreen.value.set(sunProj.x * 0.5 + 0.5, sunProj.y * 0.5 + 0.5);
+        this.godRaysPass.uniforms.uIntensity.value = visibleInFront ? 0.14 : 0.0;
+      }
+      if (this.heatHazePass) {
+        this.heatHazePass.uniforms.uTime.value = this.elapsedSec;
+        this.heatHazePass.uniforms.uStrength.value = isBoost ? 1.15 : speedNorm > 0.35 ? (speedNorm - 0.35) * 0.45 : 0.0;
+      }
+      if (this.motionBlurPass) {
+        this.motionBlurPass.uniforms.uBlurAmount.value = isBoost ? 1.0 : speedNorm > 0.42 ? (speedNorm - 0.42) * 0.72 : 0.0;
+      }
+
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+
     this.labelThrottle += dt;
     if (this.mode === 'race' && this.labelThrottle >= 0.033 && this.callbacks.onLabelsUpdate) {
       this.labelThrottle = 0;
@@ -349,25 +609,26 @@ export class RaceRenderer {
 
   private updateShowcaseCamera(dt: number): void {
     this.showcaseAngle += dt * 0.14;
-    const r = 13.5;
+    const r = 13.0;
     const targetPos = new THREE.Vector3(
       Math.sin(this.showcaseAngle) * r,
-      4.2 + Math.sin(this.showcaseAngle * 0.7) * 1.1,
+      3.4 + Math.sin(this.showcaseAngle * 0.7) * 0.9,
       -5.5 + Math.cos(this.showcaseAngle) * r
     );
-    const look = new THREE.Vector3(0, 0.8, -6.5);
+    const look = new THREE.Vector3(0, 0.75, -6.5);
     this.currentCamPos.lerp(targetPos, Math.min(1, dt * 3));
     this.currentLookAt.lerp(look, Math.min(1, dt * 3));
     this.camera.position.copy(this.currentCamPos);
     this.camera.lookAt(this.currentLookAt);
 
-    // Subtle wheel shimmer on showcase
+    // Tight shadow frustum centered on showcase trio for ultra-crisp soft shadows
     this.sunLight.target.position.set(0, 0, -6);
-    this.sunLight.position.set(140, 130, 160);
+    this.sunLight.position.copy(this.hdri.sunDirection).multiplyScalar(110);
+    this.sunLight.position.z -= 6;
   }
 
   private updateCars(dt: number, nowMs: number): void {
-    const interp = Math.min(1, dt * 15);
+    const interp = Math.min(1, dt * 16);
     for (const entry of this.cars.values()) {
       const c = entry.current;
       const t = entry.target;
@@ -385,28 +646,32 @@ export class RaceRenderer {
       c.surface = t.surface;
       c.speedKmh = t.speedKmh;
       c.position = t.position;
+      c.boostActive = t.boostActive;
+      c.boostRemainingMs = t.boostRemainingMs;
+      c.boostCooldownMs = t.boostCooldownMs;
+      c.activeSkill = t.activeSkill;
+      c.skillRemainingMs = t.skillRemainingMs;
 
       entry.rig.root.position.set(c.x, c.y, c.z);
       entry.rig.root.rotation.set(0, c.heading, 0);
       entry.rig.bodyGroup.rotation.set(c.pitch, 0, c.roll);
 
-      // Front wheel steering & all wheel spin
       entry.rig.frontWheelPivots[0].rotation.y = c.steerAngle;
       entry.rig.frontWheelPivots[1].rotation.y = c.steerAngle;
       for (const spin of entry.rig.wheelSpinMeshes) {
         spin.rotation.x = c.wheelRotation;
       }
 
-      // Brake lights glow dynamically
       entry.rig.setBrakeLight(c.brake > 0.08 ? Math.min(1, c.brake) : 0);
+      entry.rig.setBoostActive(Boolean(c.boostActive), this.elapsedSec);
+      entry.rig.setShieldActive(c.activeSkill === 'shield', this.elapsedSec);
 
-      // Tire smoke or off-track dust particles
-      if (nowMs - entry.lastSmokeAt > 55) {
-        const isOffTrackDust = (c.surface === 'gravel' || c.surface === 'grass') && c.speedKmh > 24;
-        const isTireSmoke = c.slipRatio > 0.36 && c.speedKmh > 26;
+      if (nowMs - entry.lastSmokeAt > 48) {
+        const isOffTrackDust = (c.surface === 'gravel' || c.surface === 'grass') && c.speedKmh > 22;
+        const isTireSmoke = c.slipRatio > 0.34 && c.speedKmh > 24;
         if (isOffTrackDust || isTireSmoke) {
           entry.lastSmokeAt = nowMs;
-          const rearOffset = -1.6;
+          const rearOffset = -1.65;
           const sx = c.x + Math.sin(c.heading) * rearOffset;
           const sz = c.z + Math.cos(c.heading) * rearOffset;
           this.trackEnv.particleSystem.emitSmoke(sx, c.y, sz, t.vx, t.vz, isOffTrackDust);
@@ -415,15 +680,13 @@ export class RaceRenderer {
     }
   }
 
-  private updateSharedCamera(dt: number): void {
+  private updateSharedCamera(dt: number, nowMs: number): void {
     const entries = Array.from(this.cars.values());
     if (entries.length === 0) return;
 
-    // Sort by race position (leader first)
     entries.sort((a, b) => a.current.position - b.current.position);
     const leader = entries[0].current;
 
-    // Compute bounding box & centroid of active pack
     let minX = Infinity;
     let maxX = -Infinity;
     let minZ = Infinity;
@@ -451,29 +714,38 @@ export class RaceRenderer {
     const desiredLook = new THREE.Vector3();
 
     if (this.cameraMode === 'leader') {
-      // Dynamic chase camera tightly following the leader
-      const dist = 10.5;
-      const height = 4.6;
+      // Smooth GTA-style behind-car chase camera with mouse orbit & auto-recenter
+      if (!this.isDraggingCam && nowMs - this.lastOrbitInteractAt > 1600) {
+        const recenter = Math.min(1, dt * 3.8);
+        this.orbitYawOffset *= 1 - recenter;
+        this.orbitPitchOffset *= 1 - recenter;
+      }
+
+      const speedRatio = Math.min(1, leader.speedKmh / 240);
+      const dist = 8.4 + speedRatio * 2.2;
+      const height = 2.95 + speedRatio * 0.55 + this.orbitPitchOffset * 4.5;
+      const camYaw = leader.heading + this.orbitYawOffset;
+
       desiredPos.set(
-        leader.x - Math.sin(leader.heading) * dist,
+        leader.x - Math.sin(camYaw) * dist,
         leader.y + height,
-        leader.z - Math.cos(leader.heading) * dist
+        leader.z - Math.cos(camYaw) * dist
       );
+      // Look ahead into corners for silky GTA driving feel
+      const steerLead = leader.steerAngle * 3.2;
       desiredLook.set(
-        leader.x + Math.sin(leader.heading) * 14,
-        leader.y + 1.1,
-        leader.z + Math.cos(leader.heading) * 14
+        leader.x + Math.sin(leader.heading) * 11 + Math.cos(leader.heading) * steerLead,
+        leader.y + 1.25,
+        leader.z + Math.cos(leader.heading) * 11 - Math.sin(leader.heading) * steerLead
       );
     } else if (this.cameraMode === 'overview') {
-      // High tactical sky view covering wide circuit action
       desiredPos.set(centerX - 18, Math.max(58, spread * 0.95 + 34), centerZ - 42);
       desiredLook.set(centerX, centerY, centerZ);
     } else if (this.cameraMode === 'pack_chase') {
-      // Elevated chase behind leader biased toward pack center
       const focusX = leader.x * 0.65 + centerX * 0.35;
       const focusZ = leader.z * 0.65 + centerZ * 0.35;
-      const dist = Math.min(48, 16 + spread * 0.45);
-      const height = Math.min(34, 8 + spread * 0.3);
+      const dist = Math.min(48, 15 + spread * 0.45);
+      const height = Math.min(34, 7.5 + spread * 0.3);
       desiredPos.set(
         focusX - Math.sin(leader.heading) * dist,
         leader.y + height,
@@ -485,12 +757,11 @@ export class RaceRenderer {
         focusZ + Math.cos(leader.heading) * 10
       );
     } else {
-      // Default cinematic 'broadcast' camera: keeps pack visible & smooth with gentle zoom
       const focusX = entries.length === 1 ? leader.x : centerX * 0.6 + leader.x * 0.4;
       const focusZ = entries.length === 1 ? leader.z : centerZ * 0.6 + leader.z * 0.4;
       const zoomFactor = Math.min(1.85, Math.max(0.85, spread / 42));
-      const height = entries.length === 1 ? 11 : Math.min(54, 15 + zoomFactor * 20);
-      const backDist = entries.length === 1 ? 20 : Math.min(68, 22 + zoomFactor * 24);
+      const height = entries.length === 1 ? 10.5 : Math.min(54, 15 + zoomFactor * 20);
+      const backDist = entries.length === 1 ? 19 : Math.min(68, 22 + zoomFactor * 24);
 
       desiredPos.set(
         focusX - Math.sin(leader.heading) * backDist,
@@ -504,23 +775,28 @@ export class RaceRenderer {
       );
     }
 
-    // Dynamic FOV kick with speed (subtle AAA rush)
-    const targetFov = this.cameraMode === 'leader' ? Math.min(66, 52 + leader.speedKmh * 0.05) : 52;
-    this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 4);
-    this.camera.updateProjectionMatrix();
+    // Dynamic FOV kick with speed (guarded to avoid unnecessary projection rebuilds)
+    const targetFov = this.cameraMode === 'leader' ? Math.min(68, 52 + leader.speedKmh * 0.06) : 52;
+    if (Math.abs(targetFov - this.camera.fov) > 0.02) {
+      this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 4.5);
+      this.camera.updateProjectionMatrix();
+    }
 
-    // Smooth damped camera tracking (no nausea or sudden jumps)
-    const posLerp = Math.min(1, dt * (this.cameraMode === 'leader' ? 6.5 : 3.2));
-    const lookLerp = Math.min(1, dt * (this.cameraMode === 'leader' ? 8.0 : 4.5));
+    const posLerp = Math.min(1, dt * (this.cameraMode === 'leader' ? 8.2 : 3.5));
+    const lookLerp = Math.min(1, dt * (this.cameraMode === 'leader' ? 10.5 : 4.8));
     this.currentCamPos.lerp(desiredPos, posLerp);
     this.currentLookAt.lerp(desiredLook, lookLerp);
 
     this.camera.position.copy(this.currentCamPos);
     this.camera.lookAt(this.currentLookAt);
 
-    // Keep shadow frustum centered around active cars
+    // Keep soft shadow frustum centered around active cars
     this.sunLight.target.position.set(centerX, centerY, centerZ);
-    this.sunLight.position.set(centerX + 120, centerY + 135, centerZ + 140);
+    this.sunLight.position.set(
+      centerX + this.hdri.sunDirection.x * 130,
+      centerY + this.hdri.sunDirection.y * 130,
+      centerZ + this.hdri.sunDirection.z * 130
+    );
   }
 
   private computeProjectedLabels(): ProjectedLabel[] {
@@ -562,6 +838,15 @@ export class RaceRenderer {
       cancelAnimationFrame(this.animFrameId);
     }
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('orientationchange', this.handleResize);
+    this.resizeObserver?.disconnect();
+
+    if (this.renderer?.domElement) {
+      this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
+    }
+    window.removeEventListener('pointermove', this.handlePointerMove);
+    window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('pointercancel', this.handlePointerUp);
 
     for (const entry of this.cars.values()) {
       entry.rig.dispose();
@@ -575,7 +860,10 @@ export class RaceRenderer {
 
     this.trackEnv?.dispose();
     this.textures?.dispose();
-    this.pmremRT?.dispose();
+    this.hdri?.dispose();
+    this.cubeRenderTarget?.dispose();
+    this.csm?.dispose();
+    this.composer?.dispose();
     if (this.renderer) {
       this.renderer.dispose();
       this.renderer.domElement.remove();
